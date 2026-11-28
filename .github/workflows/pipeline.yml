@@ -1,0 +1,143 @@
+
+name: Spring PetClinic CI-CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: spring-petclinic
+  DOCKER_REPO: docker-local
+
+jobs:
+
+  build-test-publish:
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # 1. Checkout source code
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      # 2. Set up Java
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      # 3. Force Maven repositories to Maven Central
+      - name: Configure Maven Central
+        run: |
+          mkdir -p .github/maven
+          cat > .github/maven/settings.xml <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-only</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      # 4. Compile code
+      - name: Compile application
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -s .github/maven/settings.xml clean compile
+
+      # 5. Run tests
+      - name: Run tests
+        run: |
+          ./mvnw -B -s .github/maven/settings.xml test
+
+      # 6. Package application
+      - name: Package application
+        run: |
+          ./mvnw -B -s .github/maven/settings.xml package -DskipTests
+
+      # 7. Build Docker image
+      - name: Build Docker image
+        run: |
+          docker build \
+            -t spring-petclinic:${GITHUB_SHA} .
+
+      # 8. Configure JFrog CLI
+      - name: Setup JFrog CLI
+        if: github.event_name == 'push'
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+
+      # 9. Verify JFrog connection
+      - name: Verify JFrog connection
+        if: github.event_name == 'push'
+        run: jf rt ping
+
+      # 10. Login to JFrog Docker registry
+      - name: Login to JFrog
+        if: github.event_name == 'push'
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_USER: ${{ secrets.JF_USER }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        run: |
+          REGISTRY="${JF_URL#https://}"
+          REGISTRY="${REGISTRY#http://}"
+
+          echo "$JF_ACCESS_TOKEN" | docker login "$REGISTRY" \
+            --username "$JF_USER" \
+            --password-stdin
+
+      # 11. Tag Docker image
+      - name: Tag Docker image
+        if: github.event_name == 'push'
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+        run: |
+          REGISTRY="${JF_URL#https://}"
+          REGISTRY="${REGISTRY#http://}"
+
+          docker tag spring-petclinic:${GITHUB_SHA} \
+            ${REGISTRY}/${DOCKER_REPO}/${IMAGE_NAME}:${GITHUB_SHA}
+
+          docker tag spring-petclinic:${GITHUB_SHA} \
+            ${REGISTRY}/${DOCKER_REPO}/${IMAGE_NAME}:latest
+
+      # 12. Push Docker image to JFrog
+      - name: Publish Docker image to JFrog
+        if: github.event_name == 'push'
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+        run: |
+          REGISTRY="${JF_URL#https://}"
+          REGISTRY="${REGISTRY#http://}"
+
+          docker push \
+            ${REGISTRY}/${DOCKER_REPO}/${IMAGE_NAME}:${GITHUB_SHA}
+
+          docker push \
+            ${REGISTRY}/${DOCKER_REPO}/${IMAGE_NAME}:latest
+
+      # 13. Logout
+      - name: Logout from JFrog
+        if: always() && github.event_name == 'push'
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+        run: |
+          REGISTRY="${JF_URL#https://}"
+          REGISTRY="${REGISTRY#http://}"
+          docker logout "$REGISTRY"
+
